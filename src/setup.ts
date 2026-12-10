@@ -120,7 +120,7 @@ export function init(dir: string, o: InitOptions): string[] {
   return done;
 }
 
-export interface Step { step: string; result: 'added' | 'already' | 'skipped' | 'replaced'; note?: string }
+export interface Step { step: string; result: 'added' | 'already' | 'skipped' | 'replaced' | 'raised'; note?: string }
 
 export interface SetupOptions {
   dry: boolean;
@@ -147,10 +147,11 @@ const EVENTS: HookEvent[] = [
   { event: 'SessionStart', timeout: 5 }, { event: 'UserPromptSubmit', timeout: 5 }, { event: 'Stop', timeout: 5 }, { event: 'SessionEnd', timeout: 10 },
 ];
 /* Live sessions (src/live.ts), only when switched on. A permission request waits up to half an hour
-   for Allow or Deny from the dashboard while Claude Code shows its own prompt; the question box is
-   followed open and closed. */
+   for Allow or Deny from the dashboard while Claude Code shows its own prompt, and while away mode is
+   on up to 12 hours (the hook ends itself a minute before this limit); the question box is followed
+   open and closed. */
 const LIVE_EVENTS: HookEvent[] = [
-  { event: 'PermissionRequest', timeout: 1800 },
+  { event: 'PermissionRequest', timeout: 43200 },
   { event: 'PreToolUse', matcher: 'AskUserQuestion', timeout: 10 },
   { event: 'PostToolUse', matcher: 'AskUserQuestion', timeout: 10 },
 ];
@@ -172,6 +173,19 @@ export function liveHooksInstalled(claudeDir?: string): boolean {
     return hooks.some((e) => (e.hooks ?? []).some((h) => ourHook(h.command)));
   } catch {
     return false;
+  }
+}
+
+/** How long Claude Code lets our PermissionRequest hook run, in seconds, from its settings: 1800 (what
+ *  `mc setup` wrote before 2026-12-07) when it cannot be read. The hook ends itself a minute short. */
+export function permissionTimeout(claudeDir?: string): number {
+  const file = join(claudeDir ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'settings.json');
+  try {
+    const hooks: HookEntry[] = JSON.parse(readFileSync(file, 'utf8')).hooks?.PermissionRequest ?? [];
+    const t = hooks.flatMap((e) => e.hooks ?? []).find((h) => ourHook(h.command))?.timeout;
+    return typeof t === 'number' && t > 0 ? t : 1800;
+  } catch {
+    return 1800;
   }
 }
 
@@ -226,6 +240,17 @@ export function setup(o: SetupOptions): Step[] {
     const missing = wanted.filter((w) => !(hooks[w.event] ?? []).some((e) => (e.matcher ?? '') === (w.matcher ?? '') && (e.hooks ?? []).some((h) => ours(h.command))));
     for (const w of missing) (hooks[w.event] ??= []).push({ ...(w.matcher ? { matcher: w.matcher } : {}), hooks: [{ type: 'command', command: cmd, timeout: w.timeout }] });
     const names = missing.map(hookName);
+    // One of ours an earlier setup gave less time (PermissionRequest had 30 minutes before 2026-12-07).
+    const raised: string[] = [];
+    for (const w of wanted) {
+      for (const e of hooks[w.event] ?? []) {
+        if ((e.matcher ?? '') !== (w.matcher ?? '')) continue;
+        for (const h of e.hooks ?? []) {
+          if (ours(h.command) && typeof h.timeout === 'number' && h.timeout < w.timeout) { h.timeout = w.timeout; raised.push(hookName(w)); }
+        }
+      }
+    }
+    if (raised.length) changed = true;
     if (o.live && !(hooks.Stop ?? []).some((e) => (e.hooks ?? []).some((h) => waitHook(h.command)))) {
       if (o.rewake ?? supportsRewake()) {
         (hooks.Stop ??= []).push({ hooks: [{ type: 'command', command: tilde(WAIT_BIN), timeout: 43200, asyncRewake: true }] });
@@ -238,6 +263,7 @@ export function setup(o: SetupOptions): Step[] {
       result: others.size ? 'replaced' : names.length ? 'added' : 'already',
       note: others.size ? `${[...others].join(', ')} swapped for ${cmd}` : names.length ? names.join(', ') : undefined,
     });
+    if (raised.length) steps.push({ step: 'Hook time limits', result: 'raised', note: `${raised.join(', ')}: away mode keeps a request answerable from the page for up to 12 hours` });
   }
 
   // 2. Sessions may edit summaries kept in Mission Control's folder, and run mc, without asking each time.
@@ -313,7 +339,7 @@ export function setup(o: SetupOptions): Step[] {
 }
 
 export const describe = (steps: Step[], dry: boolean) =>
-  steps.map((x) => `${(dry && (x.result === 'added' || x.result === 'replaced') ? `would ${x.result === 'added' ? 'add' : 'swap'}` : x.result).padEnd(9)} ${x.step}${x.note ? `: ${x.note}` : ''}`).join('\n');
+  steps.map((x) => `${(dry && (x.result === 'added' || x.result === 'replaced' || x.result === 'raised') ? `would ${({ added: 'add', replaced: 'swap', raised: 'raise' } as const)[x.result]}` : x.result).padEnd(11)} ${x.step}${x.note ? `: ${x.note}` : ''}`).join('\n');
 
 const KIND: Record<string, EventKind> = { start: 'start', sessionstart: 'start', tick: 'tick', userpromptsubmit: 'tick', prompt: 'tick', stop: 'tick', end: 'end', sessionend: 'end' };
 

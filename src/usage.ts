@@ -1,5 +1,5 @@
 // AI usage from Claude Code's own transcripts: <claude dir>/projects/<folder>/<session>.jsonl, and
-// subagents in <folder>/<session>/subagents/*.jsonl (their entries carry the parent's session id).
+// subagents under <folder>/<session>/subagents/ (their entries carry the parent's session id and isSidechain).
 // Every assistant entry holds message.id, message.model and message.usage. The same response is
 // written several times, so rows are keyed by message id and the hub ignores repeats.
 //
@@ -20,19 +20,28 @@ export const transcriptRoot = () => {
   try { return realpathSync(root); } catch { return root; }
 };
 
-/** Every transcript: <root>/<folder>/*.jsonl and <root>/<folder>/<session>/subagents/*.jsonl. */
+const dirs = (p: string) => { try { return readdirSync(p, { withFileTypes: true }); } catch { return []; } };
+
+/** Every .jsonl under a folder, however deep: a session's subagents/ holds each subagent's file, and the
+ *  agents a workflow ran in workflows/<run>/ below it. */
+export function jsonlUnder(dir: string): string[] {
+  const out: string[] = [];
+  for (const s of dirs(dir)) {
+    if (s.isFile() && s.name.endsWith('.jsonl')) out.push(join(dir, s.name));
+    else if (s.isDirectory()) out.push(...jsonlUnder(join(dir, s.name)));
+  }
+  return out;
+}
+
+/** Every transcript: <root>/<folder>/*.jsonl and everything under <root>/<folder>/<session>/subagents/. */
 export function transcriptFiles(root = transcriptRoot()): string[] {
   const out: string[] = [];
-  const dirs = (p: string) => { try { return readdirSync(p, { withFileTypes: true }); } catch { return []; } };
   for (const folder of dirs(root)) {
     if (!folder.isDirectory()) continue;
     const fp = join(root, folder.name);
     for (const e of dirs(fp)) {
       if (e.isFile() && e.name.endsWith('.jsonl')) out.push(join(fp, e.name));
-      else if (e.isDirectory()) {
-        const sub = join(fp, e.name, 'subagents');
-        for (const s of dirs(sub)) if (s.isFile() && s.name.endsWith('.jsonl')) out.push(join(sub, s.name));
-      }
+      else if (e.isDirectory()) out.push(...jsonlUnder(join(fp, e.name, 'subagents')));
     }
   }
   return out;
@@ -41,12 +50,20 @@ export function transcriptFiles(root = transcriptRoot()): string[] {
 export type RawUsage = Omit<UsageRow, 'project'> & { cwd: string };
 
 /** Usage rows in a run of whole transcript lines. Skips other entries, errors ('<synthetic>')
- *  and anything before `since`; keeps one row per message id. */
-export function parseUsage(text: string, since = 0): RawUsage[] {
+ *  and anything before `since`; keeps one row per message id. A subagent's response (its entry
+ *  says `isSidechain`) is marked `sub`.
+ *  `head`: given for a file whose first prompt has not been read yet, and kept across its chunks
+ *  and runs. A fork's transcript opens with a copy of its parent's last response, same message id,
+ *  before the fork's own prompt: that one is the parent's, so nothing is marked until the file's
+ *  first user entry has gone by. The copy is still a row (no response is ever dropped here): when
+ *  the parent is a subagent itself, its own file marks that response, and the hub only ever adds
+ *  the mark to a row, whichever copy it met first. */
+export function parseUsage(text: string, since = 0, head?: { user: boolean }): RawUsage[] {
   const rows = new Map<string, RawUsage>();
   for (const line of text.split('\n')) {
+    if (head && !head.user && line.includes('"type":"user"')) { try { head.user = JSON.parse(line).type === 'user'; } catch { /* not an entry */ } }
     if (!line.includes('"usage"') || !line.includes('"assistant"')) continue; // cheap test first: most lines are tool output
-    let e: { type?: string; sessionId?: string; timestamp?: string; cwd?: string; message?: { id?: string; model?: string; usage?: Record<string, unknown> } };
+    let e: { type?: string; sessionId?: string; timestamp?: string; cwd?: string; isSidechain?: boolean; message?: { id?: string; model?: string; usage?: Record<string, unknown> } };
     try { e = JSON.parse(line); } catch { continue; }
     const m = e.message, u = m?.usage;
     if (e.type !== 'assistant' || !m?.id || !u || !m.model || m.model === '<synthetic>' || !e.sessionId) continue;
@@ -63,6 +80,7 @@ export function parseUsage(text: string, since = 0): RawUsage[] {
       cacheWrite5m: w5 + unsplit, cacheWrite1h: w1,
       webSearch: n((u.server_tool_use as Record<string, unknown> | undefined)?.web_search_requests),
       fast: u.speed === 'fast',
+      ...(e.isSidechain === true && (!head || head.user) ? { sub: true as const } : {}),
     });
   }
   return [...rows.values()];
@@ -125,7 +143,8 @@ export function attribute(rows: RawUsage[], events: ActivityEvent[], fallback: (
   });
 }
 
-interface State { since: number; files: Record<string, number> }
+/** `heads`: the files read so far without meeting their first prompt (see parseUsage's `head`). */
+interface State { since: number; files: Record<string, number>; heads?: Record<string, true> }
 
 /** New usage rows from every transcript since the last run. `since` (epoch seconds) is fixed on
  *  the first run: the start of time tracking, so hours and dollars cover the same days. Call
@@ -140,6 +159,7 @@ export function collect(stateFile: string, firstSince: () => number, root = tran
     try { return [realpathSync(f), n]; } catch { return [f, n]; }
   }));
   const rows: RawUsage[] = [];
+  const heads = (state.heads ??= {});
   let files = 0, bytes = 0;
   for (const f of transcriptFiles(root)) {
     let st;
@@ -148,22 +168,27 @@ export function collect(stateFile: string, firstSince: () => number, root = tran
     if (st.size === from) continue;
     if (!(f in state.files) && st.mtimeMs / 1000 < state.since) { state.files[f] = st.size; continue; } // nothing in it is new enough
     try {
-      const to = readNewLines(f, from, (text) => { for (const r of parseUsage(text, state.since)) rows.push(r); });
+      // Read on from an earlier run that met the file's first prompt: it has gone by. A new or rewritten file is
+      // read from its start, and one an earlier run caught part way through its opening lines is still waiting.
+      const head = { user: from > 0 && from <= st.size && !heads[f] };
+      const to = readNewLines(f, from, (text) => { for (const r of parseUsage(text, state.since, head)) rows.push(r); });
       files++; bytes += to - (from > st.size ? 0 : from);
       state.files[f] = to;
+      if (head.user) delete heads[f]; else heads[f] = true;
     } catch { /* unreadable this time: try again next run */ }
   }
   for (const f of Object.keys(state.files)) if (!existsSync(f)) delete state.files[f];
+  for (const f of Object.keys(heads)) if (!(f in state.files)) delete heads[f];
   return { rows, files, bytes, save: () => writeFileSync(stateFile, JSON.stringify(state)) };
 }
 
 /** Run fn unless another run holds the lock (a lock older than 10 minutes is a crashed run). */
-export async function withLock<T>(lockFile: string, fn: () => Promise<T>): Promise<T | 'busy'> {
+export async function withLock<T>(lockFile: string, fn: () => Promise<T>, staleMs = 10 * 60_000): Promise<T | 'busy'> {
   try {
     closeSync(openSync(lockFile, 'wx'));
   } catch {
     let stale = false;
-    try { stale = Date.now() - statSync(lockFile).mtimeMs > 10 * 60_000; } catch { stale = true; }
+    try { stale = Date.now() - statSync(lockFile).mtimeMs > staleMs; } catch { stale = true; }
     if (!stale) return 'busy';
     try { unlinkSync(lockFile); closeSync(openSync(lockFile, 'wx')); } catch { return 'busy'; }
   }

@@ -8,6 +8,7 @@ import { chmodSync, readdirSync, readFileSync, renameSync, statSync, writeFileSy
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { MC_HOME } from './outbox.ts';
+import { gatewayId } from './gateway.ts';
 
 export interface SeenAccount { email: string; name: string; org: string; first: number; last: number; label?: string }
 
@@ -95,6 +96,9 @@ export function saveAccounts(seen: Record<string, SeenAccount>): void {
 /** The account signed in now, as its short id; '' when Claude Code's state can't be read. A new
  *  account, or one not noted for an hour, is written to accounts.json (at most once an hour). */
 export function currentAccount(now = Math.floor(Date.now() / 1000)): string {
+  // A gateway's folder (src/gateway.ts) has no sign-in: its sessions run on the gateway, by its id.
+  const gw = /^(.*)\/gateways\/([a-z0-9][a-z0-9-]{0,40})\/?$/.exec(process.env.CLAUDE_CONFIG_DIR ?? '');
+  if (gw && gw[1] === (process.env.MC_HOME ?? MC_HOME)) return gatewayId(gw[2]);
   // Claude Code's state file can be megabytes: parse it only when it changed (a hook runs on
   // every prompt), remembering the answer by its size and time in a small cache beside accounts.json.
   const file = claudeState();

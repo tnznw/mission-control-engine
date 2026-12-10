@@ -94,19 +94,52 @@ test('collect: every transcript and subagent once, then only what is new', () =>
   const root = mkdtempSync(join(tmpdir(), 'mc-tr-'));
   mkdirSync(join(root, 'proj/s1/subagents'), { recursive: true });
   writeFileSync(join(root, 'proj/s1.jsonl'), entry('m1', T0, {}) + '\n');
-  writeFileSync(join(root, 'proj/s1/subagents/agent-x.jsonl'), entry('m2', T0, {}, { isSidechain: true }) + '\n');
+  const prompt = JSON.stringify({ type: 'user', isSidechain: true, sessionId: 's1', message: { role: 'user', content: 'do it' } });
+  const side = (id: string, ts: number) => entry(id, ts, {}, { isSidechain: true });
+  writeFileSync(join(root, 'proj/s1/subagents/agent-x.jsonl'), [prompt, side('m2', T0)].join('\n') + '\n');
+  // A fork: its file opens with a copy of the parent's response (m1), then its own prompt and its own work.
+  writeFileSync(join(root, 'proj/s1/subagents/agent-fork.jsonl'), [side('m1', T0), prompt, side('m5', T0 + 1)].join('\n') + '\n');
+  // An agent run by a workflow sits a folder deeper.
+  mkdirSync(join(root, 'proj/s1/subagents/workflows/run1'), { recursive: true });
+  writeFileSync(join(root, 'proj/s1/subagents/workflows/run1/agent-w.jsonl'), [prompt, side('m6', T0 + 2)].join('\n') + '\n');
   const old = join(root, 'proj/old.jsonl');
   writeFileSync(old, entry('m0', T0 - 86400 * 30, {}) + '\n');
   utimesSync(old, T0 - 86400 * 30, T0 - 86400 * 30); // untouched since before tracking: skipped unread
   const state = join(root, 'state.json');
   const a = collect(state, () => T0 - 60, root);
-  assert.deepEqual(a.rows.map((r) => r.id).sort(), ['m1', 'm2']);
-  assert.equal(a.files, 2);
+  const kinds = (rows: RawUsage[]) => [...new Set(rows.map((r) => r.id + (r.sub ? ' sub' : ' main')))].sort();
+  assert.deepEqual(kinds(a.rows), ['m1 main', 'm2 sub', 'm5 sub', 'm6 sub'], 'a subagent\'s responses are marked, the workflow\'s too; the parent\'s response a fork copies in stays the main session\'s, whichever file is read first');
+  assert.equal(attribute(a.rows, [], () => 'p').find((r) => r.id === 'm2')?.sub, true, 'and the mark is on the row that is sent');
+  assert.equal(a.files, 4);
   a.save();
   assert.equal(collect(state, () => 0, root).rows.length, 0);
   appendFileSync(join(root, 'proj/s1.jsonl'), entry('m3', T0 + 5, {}) + '\n' + entry('m4', T0 + 6, {}).slice(0, 40));
+  appendFileSync(join(root, 'proj/s1/subagents/agent-fork.jsonl'), side('m7', T0 + 7) + '\n');
+  // A fork caught while its opening lines were being written: the copy's first line now, its second and the prompt later.
+  const slow = join(root, 'proj/s1/subagents/agent-slow.jsonl');
+  writeFileSync(slow, side('m3', T0 + 5) + '\n');
   const b = collect(state, () => 0, root);
-  assert.deepEqual(b.rows.map((r) => r.id), ['m3']); // m4 is still being written
+  assert.deepEqual(kinds(b.rows), ['m3 main', 'm7 sub'], 'm4 is still being written; a file read on from an earlier run is past its first prompt');
+  b.save();
+  appendFileSync(slow, [side('m3', T0 + 5), prompt, side('m8', T0 + 8)].join('\n') + '\n');
+  const c = collect(state, () => 0, root);
+  assert.deepEqual(kinds(c.rows), ['m3 main', 'm8 sub'], 'a run that stopped before the prompt goes on waiting for it in the next');
+  c.save();
+  appendFileSync(slow, side('m9', T0 + 9) + '\n');
+  assert.deepEqual(kinds(collect(state, () => 0, root).rows), ['m9 sub']);
+});
+
+test('parse: a subagent\'s entry is marked by its own word, and only a file read from its start waits for the first prompt', () => {
+  const side = entry('m1', T0, {}, { isSidechain: true });
+  assert.equal(parseUsage(side)[0].sub, true, 'the tail of a transcript, as the workers board reads it');
+  assert.equal(parseUsage(entry('m1', T0, {}))[0].sub, undefined);
+  const head = { user: false };
+  assert.equal(parseUsage(side, 0, head)[0].sub, undefined, 'before the first prompt: the parent\'s');
+  // A tool result that only mentions a user entry is not one.
+  parseUsage(JSON.stringify({ type: 'assistant', sessionId: 's1', message: { content: [{ type: 'tool_use', input: { type: 'user' } }] } }), 0, head);
+  assert.equal(head.user, false);
+  parseUsage(JSON.stringify({ type: 'user', message: { content: 'go' } }), 0, head);
+  assert.equal(parseUsage(side, 0, head)[0].sub, true, 'the next chunk of the same file remembers the prompt went by');
 });
 
 test('lock: a second run backs off while the first holds it', async () => {

@@ -37,6 +37,22 @@ export function stretches(events: ActivityEvent[], idleCap = DEFAULT_IDLE_CAP): 
   return out;
 }
 
+/** Time at the desk (2026-12-07): stretches that overlap count once, however many sessions ran at once,
+ *  like looking down on the timeline from above. `stacked` is the same stretches added up, as hours per
+ *  project are, so stacked / desk is how many sessions ran at once on average. Both are clipped to
+ *  [from, to) when given. Seconds. */
+export function deskTime(list: Stretch[], from = -Infinity, to = Infinity): { desk: number; stacked: number } {
+  const iv = list.map((s) => [Math.max(s.start, from), Math.min(s.start + s.seconds, to)] as const)
+    .filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0]);
+  let desk = 0, stacked = 0, a0 = 0, b0 = -Infinity;
+  for (const [a, b] of iv) {
+    stacked += b - a;
+    if (a > b0) { if (b0 > a0) desk += b0 - a0; a0 = a; b0 = b; } else b0 = Math.max(b0, b);
+  }
+  if (b0 > a0) desk += b0 - a0;
+  return { desk, stacked };
+}
+
 /** Seconds of active time per project. */
 export function activeSeconds(events: ActivityEvent[], idleCap = DEFAULT_IDLE_CAP): Map<string, number> {
   const totals = new Map<string, number>();

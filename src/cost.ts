@@ -19,6 +19,7 @@ export interface UsageRow {
   webSearch: number; // web search requests
   fast: boolean; // fast mode: premium price
   account?: string; // the Claude account, from the session's events (src/account.ts)
+  sub?: true; // a subagent's response (src/usage.ts); absent on a main session's, and on rows read before this was kept
 }
 
 /** US$ per million tokens. A cache write costs 1.25x input (5-minute) or 2x input (1-hour). */

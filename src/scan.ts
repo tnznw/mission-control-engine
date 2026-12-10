@@ -160,6 +160,14 @@ export function scratchpadHome(cwd: string): string | null {
 
 const TRANSCRIPT = new RegExp(`/projects/(-[^/]+)/${UUID}\\.jsonl$`, 'i');
 
+/** The temp folder Claude Code keeps for one session, /tmp (or CLAUDE_CODE_TMPDIR)/claude-<uid>/<the folder it was opened in,
+ *  encoded>/<session id>, read from its transcript's path; null when the path is not one Claude Code wrote. */
+export function sessionTemp(transcriptPath: string | undefined): string | null {
+  const m = transcriptPath ? new RegExp(`/projects/(-[^/]+)/(${UUID})\\.jsonl$`, 'i').exec(transcriptPath.split(sep).join('/')) : null;
+  const uid = process.getuid?.();
+  return m && uid !== undefined ? join(process.env.CLAUDE_CODE_TMPDIR || '/tmp', `claude-${uid}`, m[1], m[2]) : null;
+}
+
 /** The folder a session was opened in: Claude Code keeps its transcript at
  *  <config>/projects/<that folder, encoded as above>/<session id>.jsonl. `cwd` is tried first, the
  *  usual answer, so the disk is only walked once a session has gone elsewhere. Null when unknown. */

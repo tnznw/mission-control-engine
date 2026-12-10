@@ -79,7 +79,7 @@ test('the folder a session was opened in, read from where Claude Code keeps its 
   assert.equal(openedIn(undefined, home), null);
 });
 
-test('a sibling git worktree counts toward the project it was made from, by its .git file or, once removed, by its name', () => {
+test('a sibling git worktree counts toward the project it was made from, by its .git file or, once removed, by its name', async () => {
   const { home, mk } = world();
   writeFileSync(join(process.env.MC_HOME!, 'config.json'), JSON.stringify({ roots: [join(home, 'code')], summaries: join(home, 'mc/projects') }));
   reloadConfig();
@@ -102,6 +102,10 @@ test('a sibling git worktree counts toward the project it was made from, by its 
   assert.equal(sessionProject(join(home, 'code/app-mobile/src')).id, 'unassigned');
   mk('code/rel-fix/.git', 'gitdir: ../app/.git/worktrees/rel\n'); // git 2.48+ relative pointer
   assert.equal(sessionProject(join(home, 'code/rel-fix')).id, 'app');
+  // mc report, inbox and log run where a worker works: in its worktree, which is its project's.
+  const { here } = await import('../src/cli.ts');
+  assert.equal(here(join(home, 'code/lead-fix/src')).id, 'app');
+  assert.throws(() => here(join(home, 'code/apple')), /no PROJECT\.md here or above/);
 });
 
 test('settings: a missing key means the first install, so it keeps working untouched', () => {

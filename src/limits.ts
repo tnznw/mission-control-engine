@@ -9,10 +9,12 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { accountId } from './account.ts';
-import { expand } from './config.ts';
+import { expand, tilde } from './config.ts';
 
-export interface LimitWindow { kind: string; label: string; percent: number; resetsAt: number | null; active: boolean }
-export interface AccountLimits { id: string; plan: string | null; windows: LimitWindow[]; at: number }
+/** `usd`: on a gateway's window, its spend this month by the provider's own count, as a number (the label says it in words). */
+export interface LimitWindow { kind: string; label: string; percent: number; resetsAt: number | null; active: boolean; usd?: number }
+/** `providerLimit`: a gateway's hard limit on its key at the provider, US$ (null: none set). */
+export interface AccountLimits { id: string; plan: string | null; windows: LimitWindow[]; at: number; providerLimit?: number | null }
 
 /** The sign-in folders to read: '' is Claude Code's default sign-in (no CLAUDE_CONFIG_DIR, state in
  *  ~/.claude.json); a folder ending in /* is each folder in it that has a sign-in. */
@@ -85,7 +87,7 @@ export type Asked = { usage: any } | { error: string };
 export function askUsage(dir: string, timeoutMs = 20_000, bin = claudeBin()): Promise<Asked> {
   return new Promise((resolve) => {
     const env: NodeJS.ProcessEnv = {};
-    for (const [k, v] of Object.entries(process.env)) if (!/^(ANTHROPIC_API_KEY|CLAUDECODE|CLAUDE_CODE_.*|CLAUDE_CONFIG_DIR)$/.test(k)) env[k] = v;
+    for (const [k, v] of Object.entries(process.env)) if (!/^(ANTHROPIC_.*|CLAUDECODE|CLAUDE_CODE_.*|CLAUDE_CONFIG_DIR)$/.test(k)) env[k] = v; // no ANTHROPIC_*: a gateway's base URL or token would read the wrong account
     if (dir) env.CLAUDE_CONFIG_DIR = dir;
     let done = false, buf = '';
     const finish = (v: Asked) => { if (done) return; done = true; clearTimeout(timer); try { p.kill(); } catch { /* gone */ } resolve(v); };
@@ -130,4 +132,22 @@ export async function readLimits(dirs: string[], ask: (dir: string) => Promise<A
     else missed.push({ dir, why: 'error' in a ? a.error : 'no limits in the answer (an API key, or a plan without them)' });
   }
   return { accounts, missed };
+}
+
+/** How long `mc limits --json` waits for another reading: as long as that one may take (askUsage gives
+ *  each sign-in folder 20 s), and a margin. MC_LIMITS_WAIT (seconds) sets it for a script that would
+ *  rather retry sooner. */
+export const jsonWait = (folders: number, env = process.env.MC_LIMITS_WAIT) =>
+  env !== undefined && env.trim() !== '' && Number.isFinite(Number(env)) && Number(env) >= 0 ? Number(env) * 1000 : (20 * Math.max(1, folders) + 10) * 1000;
+
+/** `mc limits --json`: each account by its short id and the name given it (null: none), `reserved` when
+ *  no worker may go onto it (mc config reserve), with every window; the folders that gave none, and why. Nothing from the sign-in itself (no email, no token). */
+export function limitsJson(accounts: AccountLimits[], missed: { dir: string; why: string }[], seen: Record<string, { label?: string }>, reserved: ReadonlySet<string> = new Set()) {
+  return {
+    accounts: accounts.map((a) => ({
+      id: a.id, label: seen[a.id]?.label ?? null, plan: a.plan, at: a.at, ...(reserved.has(a.id) ? { reserved: true } : {}),
+      windows: a.windows.map((w) => ({ kind: w.kind, label: w.label, percent: w.percent, resetsAt: w.resetsAt, active: w.active, ...(w.usd === undefined ? {} : { usd: w.usd }) })),
+    })),
+    missed: missed.map((m) => ({ dir: tilde(m.dir) || '~ (default sign-in)', why: m.why })),
+  };
 }
